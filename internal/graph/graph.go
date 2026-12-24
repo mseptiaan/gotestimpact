@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -25,16 +27,14 @@ type Package struct {
 	Files []string
 	// Embeds holds the absolute paths of files embedded by non-test code.
 	Embeds map[string]bool
-	// Deps lists the module packages this package depends on, directly or
-	// transitively (not counting test-only imports).
-	Deps []string
 }
 
 // Graph is the package graph of a module.
 type Graph struct {
 	// Packages is keyed by import path.
 	Packages map[string]*Package
-	// TestDeps maps each package that has tests to the set of module
+	// TestDeps maps each package that has tests and matches the requested
+	// patterns to the set of module
 	// packages its test binary depends on, including dependencies that are
 	// imported only by its _test.go files.
 	TestDeps map[string]map[string]bool
@@ -52,11 +52,13 @@ func (g *Graph) TestPackages() []string {
 
 // LoadOptions configures Load.
 type LoadOptions struct {
-	// Dir is where `go list` runs.
+	// Dir is where Patterns are resolved.
 	Dir string
+	// ModuleRoot is the module directory. All of its packages are loaded.
+	ModuleRoot string
 	// Tags is passed as -tags.
 	Tags string
-	// Patterns are the package patterns to load, e.g. ./...
+	// Patterns select the packages whose tests may run, e.g. ./...
 	Patterns []string
 }
 
@@ -104,20 +106,38 @@ var listFields = []string{
 	"TestGoFiles", "XTestGoFiles", "IgnoredGoFiles", "IgnoredOtherFiles",
 }
 
-// Load runs `go list -e -test` and builds the graph.
+// Load runs `go list -e -test` and builds the graph. Packages covers the
+// whole module, so a change outside Patterns still reaches the tests that
+// depend on it; TestDeps covers only the packages matching Patterns.
 func Load(ctx context.Context, opt LoadOptions) (*Graph, error) {
-	args := []string{"list", "-e", "-test", "-json=" + strings.Join(listFields, ",")}
-	if opt.Tags != "" {
-		args = append(args, "-tags="+opt.Tags)
-	}
 	patterns := opt.Patterns
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
+	matched, err := list(ctx, opt.Dir, opt.Tags, patterns)
+	if err != nil {
+		return nil, err
+	}
+	if canonical(opt.Dir) == canonical(opt.ModuleRoot) && slices.Contains(patterns, "./...") {
+		return build(matched, nil), nil
+	}
+	module, err := list(ctx, opt.ModuleRoot, opt.Tags, []string{"./..."})
+	if err != nil {
+		return nil, err
+	}
+	return build(matched, module), nil
+}
+
+// list runs `go list -e -test -json` in dir.
+func list(ctx context.Context, dir, tags string, patterns []string) ([]*listEntry, error) {
+	args := []string{"list", "-e", "-test", "-json=" + strings.Join(listFields, ",")}
+	if tags != "" {
+		args = append(args, "-tags="+tags)
+	}
 	args = append(args, patterns...)
 
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = opt.Dir
+	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -127,7 +147,7 @@ func Load(ctx context.Context, opt LoadOptions) (*Graph, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
-	g, parseErr := Parse(stdout)
+	entries, parseErr := parse(stdout)
 	// Drain so the go command never blocks on a full pipe.
 	_, _ = io.Copy(io.Discard, stdout)
 	if err := cmd.Wait(); err != nil {
@@ -136,17 +156,17 @@ func Load(ctx context.Context, opt LoadOptions) (*Graph, error) {
 	if parseErr != nil {
 		return nil, fmt.Errorf("parsing go list output: %w", parseErr)
 	}
-	return g, nil
+	return entries, nil
 }
 
-// Parse builds a graph from the JSON stream printed by `go list -test -json`.
-func Parse(r io.Reader) (*Graph, error) {
-	var base, testMains []*listEntry
+// parse reads the JSON stream printed by `go list -test -json`.
+func parse(r io.Reader) ([]*listEntry, error) {
+	var entries []*listEntry
 	dec := json.NewDecoder(r)
 	for {
 		e := new(listEntry)
-		if err := dec.Decode(e); err == io.EOF {
-			break
+		if err := dec.Decode(e); errors.Is(err, io.EOF) {
+			return entries, nil
 		} else if err != nil {
 			return nil, err
 		}
@@ -156,68 +176,77 @@ func Parse(r io.Reader) (*Graph, error) {
 		case e.ForTest != "":
 			// "p [p.test]" and "p_test [p.test]" variants. Their
 			// dependencies are already included in the p.test entry.
-		case e.Name == "main" && strings.HasSuffix(e.ImportPath, ".test"):
-			testMains = append(testMains, e)
 		default:
-			base = append(base, e)
+			entries = append(entries, e)
 		}
 	}
+}
 
-	g := &Graph{
-		Packages: make(map[string]*Package, len(base)),
-		TestDeps: make(map[string]map[string]bool, len(testMains)),
+// build makes the graph from the entries matching the patterns, whose tests
+// may run, and the other entries of the module, which only add packages.
+func build(matched, module []*listEntry) *Graph {
+	g := &Graph{Packages: map[string]*Package{}, TestDeps: map[string]map[string]bool{}}
+	isTestMain := func(e *listEntry) bool {
+		return e.Name == "main" && strings.HasSuffix(e.ImportPath, ".test")
 	}
-	add := func(e *listEntry) {
-		dir := canonical(e.Dir)
-		p := &Package{ImportPath: e.ImportPath, Dir: dir}
-		for _, list := range e.fileLists() {
-			for _, f := range list {
-				if !filepath.IsAbs(f) {
-					f = filepath.Join(dir, filepath.FromSlash(f))
-				}
-				p.Files = append(p.Files, f)
-			}
-		}
-		for _, f := range e.EmbedFiles {
-			if p.Embeds == nil {
-				p.Embeds = map[string]bool{}
-			}
-			p.Embeds[filepath.Join(dir, filepath.FromSlash(f))] = true
-		}
-		g.Packages[e.ImportPath] = p
-	}
-	for _, e := range base {
-		add(e)
-	}
-	for _, e := range base {
-		p := g.Packages[e.ImportPath]
-		for _, d := range e.Deps {
-			if _, ok := g.Packages[d]; ok {
-				p.Deps = append(p.Deps, d)
-			}
+	all := slices.Concat(module, matched)
+	for _, e := range all {
+		if !isTestMain(e) {
+			g.Packages[e.ImportPath] = newPackage(e)
 		}
 	}
-
-	for _, e := range testMains {
+	// testedBy returns the package whose test binary e is, or "" for a real
+	// package whose path happens to end in ".test".
+	testedBy := func(e *listEntry) string {
 		pkg := strings.TrimSuffix(e.ImportPath, ".test")
-		p, ok := g.Packages[pkg]
-		if !ok || p.Dir != canonical(e.Dir) {
-			// A real package whose path happens to end in ".test".
-			add(e)
+		if p, ok := g.Packages[pkg]; ok && p.Dir == canonical(e.Dir) {
+			return pkg
+		}
+		return ""
+	}
+	for _, e := range all {
+		if isTestMain(e) && testedBy(e) == "" {
+			g.Packages[e.ImportPath] = newPackage(e)
+		}
+	}
+	for _, e := range matched {
+		if !isTestMain(e) {
+			continue
+		}
+		pkg := testedBy(e)
+		if pkg == "" {
 			continue
 		}
 		deps := map[string]bool{pkg: true}
 		for _, d := range e.Deps {
-			if i := strings.Index(d, " ["); i >= 0 {
-				d = d[:i]
-			}
+			d, _, _ = strings.Cut(d, " [")
 			if _, ok := g.Packages[d]; ok {
 				deps[d] = true
 			}
 		}
 		g.TestDeps[pkg] = deps
 	}
-	return g, nil
+	return g
+}
+
+func newPackage(e *listEntry) *Package {
+	dir := canonical(e.Dir)
+	p := &Package{ImportPath: e.ImportPath, Dir: dir}
+	for _, list := range e.fileLists() {
+		for _, f := range list {
+			if !filepath.IsAbs(f) {
+				f = filepath.Join(dir, filepath.FromSlash(f))
+			}
+			p.Files = append(p.Files, f)
+		}
+	}
+	for _, f := range e.EmbedFiles {
+		if p.Embeds == nil {
+			p.Embeds = map[string]bool{}
+		}
+		p.Embeds[filepath.Join(dir, filepath.FromSlash(f))] = true
+	}
+	return p
 }
 
 func canonical(dir string) string {

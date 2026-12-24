@@ -39,3 +39,17 @@ func Letter(i int) string {
 	}
 	return "a"
 }
+
+const (
+	Red  = "red"
+	Blue = "blue" // MARK:plain-const
+)
+
+const (
+	Low  = 1
+	Same // MARK:repeated-const
+)
+
+func IsRed(s string) bool { return s == Red }
+
+func IsLow(i int) bool { return i == Low }

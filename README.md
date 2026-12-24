@@ -34,7 +34,9 @@ gotestimpact [flags] [packages] [-- go test flags]
 ```
 
 Run it from your module root (or pass `-C dir`). `packages` defaults to `./...`
-and everything after `--` goes straight to `go test`.
+and everything after `--` goes straight to `go test`. Packages limit which tests
+may run, not which changes count: `gotestimpact ./cmd/...` still runs a test in
+`cmd` when the code it reaches in `internal` changed.
 
 ```bash
 # Tests affected by this branch, against origin/main (auto-detected)
@@ -94,9 +96,9 @@ usage or setup errors.
    only from `_test.go` files and from external `package foo_test` tests. A
    test package is selected when it changed itself or depends on a changed
    package, directly or transitively.
-4. **Packages → test functions** (default, `-by=func`). The packages
-   between the change and the tests are type-checked (`go/packages`), and a
-   reference graph is built between top-level declarations: functions,
+4. **Packages → test functions** (default, `-by=func`). The module
+   packages linked into the selected test binaries are type-checked
+   (`go/packages`), and a reference graph is built between top-level declarations: functions,
    methods, types, struct fields, variables and constants. Changed lines
    (from `git diff -U0`) are mapped to the declarations that contain them,
    and a test function is selected when it reaches one of them through the
@@ -122,6 +124,8 @@ running more:
 - **Struct fields.** Code that reads or writes a field depends on it. Code
   that creates or declares a value of the struct also depends on its layout,
   which covers reflection (`json.Marshal`, database scanning).
+- **Constants.** A `const` block that uses `iota` or implicit repetition
+  changes as one unit. In other blocks each constant counts on its own.
 - **Init-time code.** Changes reaching `init` functions, blank variables
   with side effects (`var _ = register()`) or blank imports run every test
   in every binary that links the package. Compile-time checks such as

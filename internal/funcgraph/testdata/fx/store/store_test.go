@@ -22,3 +22,21 @@ func TestLetter(t *testing.T) {
 		t.Fatal("bad")
 	}
 }
+
+func TestRed(t *testing.T) {
+	if !IsRed(Red) {
+		t.Fatal("bad")
+	}
+}
+
+func TestBlue(t *testing.T) {
+	if IsRed(Blue) {
+		t.Fatal("bad")
+	}
+}
+
+func TestLow(t *testing.T) {
+	if !IsLow(1) {
+		t.Fatal("bad")
+	}
+}
