@@ -24,6 +24,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -383,9 +384,7 @@ func (b *builder) genDecl(d *ast.GenDecl) []*span {
 		}
 
 	case token.CONST, token.VAR:
-		// A parenthesised const block is treated as one unit: iota and
-		// implicit repetition tie its values together.
-		block := d.Tok == token.CONST && d.Lparen.IsValid()
+		block := d.Tok == token.CONST && d.Lparen.IsValid() && b.tiedConsts(d)
 		var blockSpan *span
 		if block {
 			blockSpan = &span{start: b.line(d.Pos()), end: b.line(d.End())}
@@ -434,6 +433,27 @@ func (b *builder) genDecl(d *ast.GenDecl) []*span {
 		}
 	}
 	return spans
+}
+
+// tiedConsts reports whether the values of a const block depend on each
+// other's position, through iota or implicit repetition. Such a block changes
+// as one unit; in any other block each constant stands on its own.
+func (b *builder) tiedConsts(d *ast.GenDecl) bool {
+	return slices.ContainsFunc(d.Specs, func(s ast.Spec) bool {
+		vs := s.(*ast.ValueSpec)
+		return len(vs.Values) == 0 || slices.ContainsFunc(vs.Values, b.usesIota)
+	})
+}
+
+func (b *builder) usesIota(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && b.pkg.TypesInfo.Uses[id] == types.Universe.Lookup("iota") {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 func (b *builder) typeSpec(d *ast.GenDecl, ts *ast.TypeSpec) *span {

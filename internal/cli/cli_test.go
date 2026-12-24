@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -162,6 +163,61 @@ func TestListSpecialFiles(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// Patterns limit which tests may run, not which changes count.
+func TestPatternsSeeChangesInWholeModule(t *testing.T) {
+	dir := setupRepo(t)
+	write(t, dir, "a/a.go", "package a\n\nfunc A() int { return 2 - 1 }\n")
+	write(t, dir, "c/c.go", "package c\n\nfunc C() int { return 4 }\n")
+
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"by package", []string{"-C", dir, "-by=package", "./b/..."}, []string{"ex.com/m/b"}},
+		{"by function", []string{"-C", dir, "./b/..."}, []string{"ex.com/m/b TestB"}},
+		{"several patterns", []string{"-C", dir, "./b", "./d"}, []string{"ex.com/m/b TestB", "ex.com/m/d TestD"}},
+		{"from a subdirectory", []string{"-C", filepath.Join(dir, "b")}, []string{"ex.com/m/b TestB"}},
+		{"unaffected package", []string{"-C", dir, "./e/..."}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, out, errOut := runCLI(t, "", append([]string{"-list", "-base", "main"}, tt.args...)...)
+			if code != 0 {
+				t.Fatalf("exit %d\nstderr:\n%s", code, errOut)
+			}
+			var got []string
+			for l := range strings.Lines(out) {
+				got = append(got, strings.TrimSpace(l))
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// caller doesn't depend on the changed package, but calls it through an
+// interface it declares.
+func TestFuncModeCallThroughUnchangedPackage(t *testing.T) {
+	dir := setupRepo(t)
+	impl := "package impl\n\ntype T struct{}\n\nfunc (T) Work() int { return %s }\n"
+	write(t, dir, "impl/impl.go", strings.Replace(impl, "%s", "1", 1))
+	write(t, dir, "caller/caller.go", "package caller\n\ntype Worker interface{ Work() int }\n\nfunc Run(w Worker) int { return w.Work() }\n")
+	write(t, dir, "app/app_test.go", "package app\n\nimport (\n\t\"testing\"\n\n\t\"ex.com/m/caller\"\n\t\"ex.com/m/impl\"\n)\n\nfunc TestRun(t *testing.T) { _ = caller.Run(impl.T{}) }\n\nfunc TestOther(t *testing.T) {}\n")
+	commitAll(t, dir, "caller")
+	gitRun(t, dir, "branch", "-f", "main")
+
+	write(t, dir, "impl/impl.go", strings.Replace(impl, "%s", "2", 1))
+	want := []string{"ex.com/m/app TestRun"}
+	if got := listFuncs(t, dir, "-base", "main"); !slices.Equal(got, want) {
+		t.Errorf("whole module: got %q, want %q", got, want)
+	}
+	if got := listFuncs(t, dir, "-base", "main", "./app"); !slices.Equal(got, want) {
+		t.Errorf("one package: got %q, want %q", got, want)
 	}
 }
 

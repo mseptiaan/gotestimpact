@@ -84,6 +84,8 @@ func TestAffected(t *testing.T) {
 		{"MARK:generic", []string{"svc.TestMap"}},
 		{"MARK:unused", nil},
 		{"MARK:const", []string{"store.TestLetter"}},
+		{"MARK:plain-const", []string{"store.TestBlue"}},
+		{"MARK:repeated-const", []string{"store.TestLow"}},
 		{"MARK:field-note", []string{"store.TestGet", "store.TestJSON", "svc.TestExternalName", "svc.TestName"}},
 		{"MARK:test-comment", nil},
 		{"MARK:assert", nil},

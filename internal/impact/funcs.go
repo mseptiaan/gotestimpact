@@ -1,7 +1,9 @@
 package impact
 
 import (
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -11,30 +13,15 @@ import (
 )
 
 // PackagesToLoad returns the packages function-level analysis must read
-// from source: the changed packages, every package that depends on one, and
-// the selected test packages.
+// from source: every module package linked into a selected test binary. That
+// includes packages that don't depend on a change, because they can still call
+// changed code through an interface they declare.
 func PackagesToLoad(g *graph.Graph, res *Result) []string {
 	set := map[string]bool{}
-	for pkg := range res.Changed {
-		set[pkg] = true
-	}
-	for path, p := range g.Packages {
-		for _, d := range p.Deps {
-			if len(res.Changed[d]) > 0 {
-				set[path] = true
-				break
-			}
-		}
-	}
 	for _, s := range res.Selected {
-		set[s.Package] = true
+		maps.Copy(set, g.TestDeps[s.Package])
 	}
-	out := make([]string, 0, len(set))
-	for p := range set {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(set))
 }
 
 // Refine narrows a package-level result to the test functions that can

@@ -35,7 +35,8 @@ it type-checks the affected packages, builds a reference graph between
 declarations and runs 'go test -run' with only the tests that reach a
 changed function, method, type or variable. With -by=package it runs every
 test of each package whose test binary depends on a changed package.
-Packages default to ./... and everything after -- is passed to 'go test'.
+Packages default to ./... and limit which tests may run; changes anywhere in
+the module count. Everything after -- is passed to 'go test'.
 
 Examples:
   gotestimpact                          # changes on this branch vs origin/main
@@ -167,7 +168,7 @@ func run(cfg *config, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	}
 	logf("%s: %d changed file(s)", cs.source, len(cs.files))
 
-	g, err := graph.Load(ctx, graph.LoadOptions{Dir: dir, Tags: cfg.tags, Patterns: cfg.patterns})
+	g, err := graph.Load(ctx, graph.LoadOptions{Dir: dir, ModuleRoot: moduleRoot, Tags: cfg.tags, Patterns: cfg.patterns})
 	if err != nil {
 		return 2, err
 	}
